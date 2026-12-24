@@ -79,7 +79,7 @@ def prepare_files(files):
 
 def reset():
     state.uploader = state.get("uploader", 0) + 1
-    for key in ("caption", "hashtags", "result", "prepared"):
+    for key in ("caption", "hashtags", "result", "prepared", "cuts", "reel"):
         state.pop(key, None)
 
 
@@ -106,32 +106,104 @@ def show_result(result):
     st.button("새 게시물 만들기", on_click=reset)
 
 
+def upload_source(busy):
+    """Returns (items ready to publish, extra facts for the caption)."""
+    files = st.file_uploader("사진·영상 1~10개", type=[*media.IMAGE_TYPES, *media.VIDEO_TYPES],
+                             accept_multiple_files=True, max_upload_size=200, disabled=busy,
+                             key=f"files{state.get('uploader', 0)}",
+                             help="영상은 3초~3분. 영상 1개는 릴스로, 2개 이상은 넘겨 보는 게시물로 올라갑니다.")
+    if len(files) > 10:
+        st.error("한 번에 10개까지 올릴 수 있습니다. 파일을 줄여 주세요.")
+        files = []
+    if len(files) > 1:
+        cover = st.selectbox("첫 번째로 보일 파일", range(len(files)), format_func=lambda i: files[i].name, disabled=busy)
+        files = [files[cover], *files[:cover], *files[cover + 1:]]
+    items = prepare_files(files)
+    for item in items:
+        if item.get("kind") == "video":
+            st.video(item["data"])
+        elif "data" in item:
+            st.image(item["data"], width=320)
+    return ([] if any("error" in item for item in items) else items), {}
+
+
+def director_source(secrets, busy):
+    """Photo -> filming cards -> one clip per card -> finished reel. Same return value as upload_source."""
+    post = state.get("uploader", 0)
+    photo = st.file_uploader("옷 사진 1장", type=media.IMAGE_TYPES, max_upload_size=20, disabled=busy, key=f"garment{post}")
+    details = {
+        "자랑 한마디": st.text_input("이 옷을 한마디로 자랑한다면?", max_chars=100, disabled=busy, key=f"brag{post}"),
+        "손님 질문과 답": st.text_area("손님이 자주 묻는 질문과 답", max_chars=300, disabled=busy, key=f"question{post}",
+                                 placeholder="예: 비치나요? → 안감이 있어 비치지 않아요"),
+    }
+    worn = st.radio("촬영 방법", ("직접 입고", "옷걸이·바닥에 놓고"), horizontal=True, disabled=busy, key=f"worn{post}") == "직접 입고"
+    if st.button("컷 카드 다시 만들기" if state.get("cuts") else "컷 카드 만들기", disabled=busy or not photo,
+                 type="secondary" if state.get("cuts") else "primary"):
+        try:
+            with st.spinner("AI가 옷을 보고 촬영 순서를 짜고 있습니다"):
+                item = media.prepare(photo.name, photo.getvalue(), carousel=False)
+                cuts = ai.plan_cuts(item, details, worn, secrets["openai_api_key"], model(secrets))
+            state.cuts = {"number": state.get("cuts", {}).get("number", 0) + 1, "cards": cuts}
+        except ValueError as error:
+            st.error(str(error))
+    if not state.get("cuts"):
+        return [], details
+
+    cards = state.cuts["cards"]
+    st.info("휴대폰을 **세로로** 들고, 밝은 곳에서 한 컷에 **5초 정도씩** 따로 찍어 주세요. 얼굴과 말소리는 필요 없습니다.")
+    with st.expander("컷 카드 복사해 두기"):
+        st.code("\n\n".join(f"{i}. {card['title']}\n{card['instruction']}" for i, card in enumerate(cards, 1)),
+                language=None, wrap_lines=True)
+    clips, subtitles = [], []
+    for index, card in enumerate(cards):
+        with st.container(border=True):
+            st.markdown(f"**{index + 1}. {card['title']}** · {card['seconds']}초 사용")
+            st.text(card["instruction"])
+            clips.append(st.file_uploader(f"{index + 1}번 영상", type=media.VIDEO_TYPES, max_upload_size=200, disabled=busy,
+                                          key=f"clip{post}-{index}", label_visibility="collapsed"))
+            subtitles.append(st.text_input("자막 (비우면 넣지 않음)", value=card["subtitle"], max_chars=ai.MAX_SUBTITLE,
+                                           disabled=busy, key=f"subtitle{state.cuts['number']}-{index}"))
+    missing = [str(index) for index, file in enumerate(clips, 1) if file is None]
+    if missing:
+        st.caption(f"남은 컷: {', '.join(missing)}번")
+    key = None if missing else (tuple(file.file_id for file in clips), tuple(subtitles))
+    if st.button("릴스 만들기", type="primary", disabled=busy or bool(missing)):
+        try:
+            with st.spinner("컷을 이어 붙이고 자막을 넣고 있습니다"):
+                state.reel = {"key": key, "item": media.assemble_reel(
+                    [(file.getvalue(), text, card["seconds"]) for file, text, card in zip(clips, subtitles, cards)])}
+        except ValueError as error:
+            st.error(str(error))
+    reel = state.get("reel")
+    if not reel:
+        return [], details
+    if reel["key"] != key:
+        st.warning("영상이나 자막이 바뀌었습니다. 릴스를 다시 만들어 주세요.")
+        return [], details
+    st.video(reel["item"]["data"])
+    st.download_button("영상 저장하기", reel["item"]["data"], "reel.mp4", "video/mp4", on_click="ignore")
+    st.caption("여기서 게시하면 음악 없이 올라갑니다. 음악을 넣으려면 영상을 저장한 뒤 인스타그램 앱에서 올려 주세요.")
+    return [reel["item"]], details
+
+
+def model(secrets):
+    return secrets.get("openai_model") or "gpt-4.1-mini"
+
+
 def editor(secrets, client):
     if state.get("job") and "future" not in state.job:
         state.job = None  # Interrupted before anything was submitted.
     busy = bool(state.get("job"))
+    guided = st.radio("만드는 방법", ("컷 따라 릴스 만들기", "사진·영상 올리기"), horizontal=True, disabled=busy, key="mode",
+                      help="옷 사진 1장을 올리면 무엇을 어떻게 찍을지 알려 드리고, 찍은 영상을 릴스로 이어 붙입니다.") == "컷 따라 릴스 만들기"
     left, right = st.columns(2, gap="large")
     with left:
-        files = st.file_uploader("사진·영상 1~10개", type=[*media.IMAGE_TYPES, *media.VIDEO_TYPES],
-                                 accept_multiple_files=True, max_upload_size=200, disabled=busy,
-                                 key=f"files{state.get('uploader', 0)}",
-                                 help="영상은 3초~3분. 영상 1개는 릴스로, 2개 이상은 넘겨 보는 게시물로 올라갑니다.")
-        if len(files) > 10:
-            st.error("한 번에 10개까지 올릴 수 있습니다. 파일을 줄여 주세요.")
-            files = []
-        if len(files) > 1:
-            cover = st.selectbox("첫 번째로 보일 파일", range(len(files)), format_func=lambda i: files[i].name, disabled=busy)
-            files = [files[cover], *files[:cover], *files[cover + 1:]]
-        items = prepare_files(files)
-        ready = bool(items) and not any("error" in item for item in items)
-        for item in items:
-            if item.get("kind") == "video":
-                st.video(item["data"])
-            elif "data" in item:
-                st.image(item["data"], width=320)
+        items, facts = director_source(secrets, busy) if guided else upload_source(busy)
+    ready = bool(items)
     with right:
         with st.expander("AI에게 알려줄 내용 (선택)"):
             details = {
+                **facts,
                 "제품명": st.text_input("제품명", disabled=busy),
                 "가격": st.text_input("가격", disabled=busy),
                 "강조할 점": st.text_area("강조할 점", placeholder="예: 이번 주까지 무료 배송", disabled=busy),
@@ -142,7 +214,7 @@ def editor(secrets, client):
         if st.button(label, type="secondary" if state.get("caption") else "primary", disabled=busy or not ready):
             try:
                 with st.spinner("AI가 사진·영상을 보고 글을 쓰고 있습니다"):
-                    result = ai.generate(items, details, secrets["openai_api_key"], secrets.get("openai_model") or "gpt-4.1-mini")
+                    result = ai.generate(items, details, secrets["openai_api_key"], model(secrets))
                 state.caption, state.hashtags = result["caption"], " ".join(result["hashtags"])
                 st.rerun()
             except ValueError as error:

@@ -304,6 +304,7 @@ class AppTests(unittest.TestCase):
                 return {"status": "성공", "permalink": "https://www.instagram.com/p/a/", "detail": ""}
             upload.side_effect = slow
             app.run()
+            app.radio(key="mode").set_value("사진·영상 올리기").run()
             app.file_uploader[0].set_value([("a.png", png(), "image/png"), ("b.png", png(), "image/png")])
             app.run()
             self.click(app, "자동 생성")
@@ -322,6 +323,40 @@ class AppTests(unittest.TestCase):
             self.assertEqual(upload.call_args.args[3], "멋진 상품\n\n#상품")
             self.click(app, "새 게시물")
             self.assertEqual(app.text_area(key="caption").value, "")
+
+    def test_guided_reel_from_cards_to_caption(self):
+        plan = [{"title": f"컷{i}", "seconds": 4, "instruction": "천천히 돌아 주세요", "subtitle": f"자막{i}"} for i in range(5)]
+        app = self.app(demo=True)
+        with patch("ai.plan_cuts", return_value=plan) as planner, \
+                patch("media.assemble_reel", return_value={**VIDEO, "data": clip(3)}) as assemble, \
+                patch("ai.generate", return_value={"caption": "릴스 글", "hashtags": ["#셔츠"]}) as generate:
+            app.run()
+            self.assertEqual(app.radio(key="mode").value, "컷 따라 릴스 만들기")
+            app.file_uploader[0].set_value(("shirt.png", png(), "image/png")).run()
+            app.text_input(key="brag0").set_value("안 구겨져요").run()
+            self.click(app, "컷 카드 만들기")
+            self.assertEqual(planner.call_args.args[1]["자랑 한마디"], "안 구겨져요")
+            self.assertEqual(len(app.file_uploader), 6)
+            self.assertTrue(next(b for b in app.button if b.label == "릴스 만들기").disabled)
+
+            for index in range(1, 6):
+                app.file_uploader[index].set_value((f"{index}.mov", f"clip{index}".encode(), "video/quicktime"))
+            app.text_input(key="subtitle1-2").set_value("고친 자막")
+            app.run()
+            self.click(app, "릴스 만들기")
+            self.assertFalse(app.exception)
+            cuts = assemble.call_args.args[0]
+            self.assertEqual([cut[0] for cut in cuts], [f"clip{i}".encode() for i in range(1, 6)])
+            self.assertEqual(cuts[2][1:], ("고친 자막", 4))
+
+            self.click(app, "자동 생성")
+            self.assertEqual(app.text_area(key="caption").value, "릴스 글")
+            self.assertEqual(generate.call_args.args[1]["자랑 한마디"], "안 구겨져요")
+            self.assertEqual(assemble.call_count, 1)
+
+            # An edited subtitle makes the finished reel stale, so it can no longer be used.
+            app.text_input(key="subtitle1-0").set_value("새 자막").run()
+            self.assertTrue(next(b for b in app.button if b.label == "다시 생성").disabled)
 
     def test_demo_generates_but_cannot_publish(self):
         app = self.app(demo=True, ig_app_id="").run()
