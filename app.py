@@ -1,4 +1,6 @@
-"""Streamlit web app. Service keys live in server secrets; users only paste their Instagram token."""
+"""Streamlit web app. Service keys live in server secrets; users paste an Instagram token only to publish."""
+import hmac
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import streamlit as st
@@ -7,7 +9,7 @@ import ai
 import instagram
 import media
 
-REQUIRED = ("openai_api_key", "cloud_name", "cloud_api_key", "cloud_api_secret")
+HOSTING = ("cloud_name", "cloud_api_key", "cloud_api_secret")  # Only publishing needs these.
 
 st.set_page_config(page_title="인스타 업로더", page_icon="assets/icon.ico", layout="wide")
 state = st.session_state
@@ -25,11 +27,35 @@ def load_secrets():
         return {}
 
 
-def login():
-    st.write("찍을 컷을 알려 드리고, 찍은 영상을 릴스로 만들어 소개글·해시태그와 함께 인스타그램에 올립니다.")
-    with st.form("login"):
-        token = st.text_input("인스타그램 액세스 토큰", type="password", autocomplete="off")
+def allowed(secrets):
+    """Optional shared code, so strangers cannot spend the operator's AI budget."""
+    code = str(secrets.get("access_code") or "")
+    if not code or state.get("allowed"):
+        return True
+    with st.form("access"):
+        typed = st.text_input("접속 코드", type="password")
+        submitted = st.form_submit_button("들어가기", type="primary")
+    if submitted:
+        if hmac.compare_digest(typed.strip().encode(), code.encode()):
+            state.allowed = True
+            st.rerun()
+        time.sleep(1)  # Slows down guessing.
+        st.error("접속 코드가 맞지 않습니다. 안내받은 코드를 확인해 주세요.")
+    return False
+
+
+def connect_account():
+    st.write("인스타그램에 바로 올리려면 계정을 연결해 주세요. 연결만으로는 게시되지 않습니다.")
+    with st.form("connect"):
+        token = st.text_input("인스타그램 액세스 토큰", type="password", autocomplete="off", key="token")
         submitted = st.form_submit_button("연결하기", type="primary")
+    if submitted:
+        try:
+            with st.spinner("계정을 확인하는 중"):
+                state.client = instagram.connect(token)
+            st.rerun()
+        except ValueError as error:
+            st.error(str(error))
     st.caption("토큰은 저장하지 않습니다. 새로고침하거나 창을 닫으면 다시 입력해야 합니다.")
     with st.expander("토큰은 어디서 받나요?"):
         st.markdown(
@@ -38,13 +64,6 @@ def login():
             "3. **API setup with Instagram login**에서 내 인스타그램 계정을 추가합니다.\n"
             "4. `instagram_business_basic`, `instagram_business_content_publish` 권한으로 토큰을 생성해 복사합니다.\n\n"
             "토큰은 비밀번호와 같습니다. 다른 사람에게 보내지 마세요.")
-    if submitted:
-        try:
-            with st.spinner("계정을 확인하는 중"):
-                state.client = instagram.connect(token)
-            st.rerun()
-        except ValueError as error:
-            st.error(str(error))
 
 
 def prepare_files(files):
@@ -171,7 +190,7 @@ def director_source(secrets, busy):
         return [], details
     st.video(reel["item"]["data"])
     st.download_button("영상 저장하기", reel["item"]["data"], "reel.mp4", "video/mp4", on_click="ignore")
-    st.caption("여기서 게시하면 음악 없이 올라갑니다. 음악을 넣으려면 영상을 저장한 뒤 인스타그램 앱에서 올려 주세요.")
+    st.caption("영상을 저장해 인스타그램 앱에서 올리면 음악을 넣을 수 있습니다. 이 화면에서 바로 올리면 소리 없이 올라갑니다.")
     return [reel["item"]], details
 
 
@@ -179,7 +198,8 @@ def model(secrets):
     return secrets.get("openai_model") or "gpt-4.1-mini"
 
 
-def editor(secrets, client):
+def editor(secrets):
+    client = state.get("client")
     if state.get("job") and "future" not in state.job:
         state.job = None  # Interrupted before anything was submitted.
     busy = bool(state.get("job"))
@@ -226,9 +246,14 @@ def editor(secrets, client):
             show_result(state.result)
             if state.result["status"] != "실패":
                 return  # Already (or possibly) published: do not offer the same post again.
+        if not ready or not all(secrets.get(key) for key in HOSTING):
+            return
+        st.divider()
         if client is None:
-            st.info("체험 모드에서는 게시할 수 없습니다.")
-        elif st.button(f"@{client.username}에 게시하기", type="primary", disabled=not (ready and valid)):
+            connect_account()
+            return
+        st.button("다른 계정으로 연결", on_click=lambda: state.pop("client", None))
+        if st.button(f"@{client.username}에 게시하기", type="primary", disabled=not valid):
             # The thread survives Streamlit reruns and closed tabs, so a post is never cut off midway.
             state.pop("result", None)
             job = {"progress": "게시 준비 중"}
@@ -242,21 +267,14 @@ def editor(secrets, client):
 def main():
     st.title("인스타 업로더")
     secrets = load_secrets()
-    demo = secrets.get("demo") is True
-    missing = [key for key in (REQUIRED[:1] if demo else REQUIRED) if not secrets.get(key)]
-    if missing:
-        st.error("서비스 준비 중입니다. 운영자는 서버 secrets에 다음 값을 채워 주세요: " + ", ".join(missing))
+    if not secrets.get("openai_api_key"):
+        st.error("서비스 준비 중입니다. 운영자는 서버 secrets에 openai_api_key를 채워 주세요.")
         return
-    client = state.get("client")
-    if client is None and not demo:
-        login()
+    if not allowed(secrets):
         return
-    if client:
+    if client := state.get("client"):
         with st.sidebar:
             st.write(f"@{client.username} 연결됨")
-            if st.button("연결 해제", disabled=bool(state.get("job"))):
-                state.clear()
-                st.rerun()
             if st.button("최근 게시물 보기"):
                 try:
                     for post in client.recent():
@@ -264,7 +282,7 @@ def main():
                         st.link_button(f"{post.get('timestamp', '')[:10]} {title}", post["permalink"])
                 except ValueError as error:
                     st.error(str(error))
-    editor(secrets, client)
+    editor(secrets)
 
 
 main()

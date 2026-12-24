@@ -279,20 +279,25 @@ class AppTests(unittest.TestCase):
         next(button for button in app.button if label in button.label).click()
         return app.run()
 
-    def test_missing_secrets_and_login_gate(self):
-        app = self.app(cloud_name="").run()
-        self.assertIn("cloud_name", app.error[0].value)
-        app = self.app().run()
-        self.assertFalse(app.exception)
-        self.assertEqual(len(app.file_uploader), 0)
+    def labels(self, app):
+        return [button.label for button in app.button]
 
-    def test_rejected_token_stays_on_the_login_screen(self):
-        app = self.app().run()
-        with patch("instagram.connect", side_effect=instagram.InstagramError("토큰이 만료되었습니다.")):
-            app.text_input[0].set_value("bad")
-            self.click(app, "연결하기")
-        self.assertIn("토큰", app.error[0].value)
+    def test_only_the_ai_key_is_required(self):
+        app = self.app(openai_api_key="").run()
+        self.assertIn("openai_api_key", app.error[0].value)
+        app = self.app(cloud_name="").run()
+        self.assertFalse(app.exception)
+        self.assertEqual(len(app.file_uploader), 1)
+
+    def test_access_code_guards_the_app_when_set(self):
+        app = self.app(access_code="비밀1").run()
         self.assertEqual(len(app.file_uploader), 0)
+        app.text_input[0].set_value("wrong")
+        self.click(app, "들어가기")
+        self.assertEqual((len(app.error), len(app.file_uploader)), (1, 0))
+        app.text_input[0].set_value("비밀1")
+        self.click(app, "들어가기")
+        self.assertEqual(len(app.file_uploader), 1)
 
     def test_login_generate_and_publish_once(self):
         app = self.app()
@@ -305,9 +310,7 @@ class AppTests(unittest.TestCase):
                 return {"status": "성공", "permalink": "https://www.instagram.com/p/a/", "detail": ""}
             upload.side_effect = slow
             app.run()
-            app.text_input[0].set_value("my-token")
-            self.click(app, "연결하기")
-            connect.assert_called_once_with("my-token")
+            self.assertFalse(any("토큰" in field.label for field in app.text_input))
             app.radio(key="mode").set_value("사진·영상 올리기").run()
             app.file_uploader[0].set_value([("a.png", png(), "image/png"), ("b.png", png(), "image/png")])
             app.run()
@@ -315,6 +318,23 @@ class AppTests(unittest.TestCase):
             self.assertFalse(app.exception)
             self.assertEqual(app.text_area(key="caption").value, "멋진 상품")
             self.assertEqual(len(generate.call_args.args[0]), 2)
+
+            # Only now, with the result on screen, is the token requested; a bad one loses no work.
+            self.assertFalse(any("게시하기" in label for label in self.labels(app)))
+            connect.side_effect = instagram.InstagramError("토큰이 만료되었습니다.")
+            app.text_input(key="token").set_value("bad")
+            self.click(app, "연결하기")
+            self.assertIn("토큰", app.error[0].value)
+            connect.side_effect = None
+            app.text_input(key="token").set_value("my-token")
+            self.click(app, "연결하기")
+            connect.assert_called_with("my-token")
+            upload.assert_not_called()
+            self.assertEqual(app.text_area(key="caption").value, "멋진 상품")
+            self.click(app, "다른 계정")
+            self.assertEqual(app.text_area(key="caption").value, "멋진 상품")
+            app.text_input(key="token").set_value("my-token")
+            self.click(app, "연결하기")
             self.click(app, "게시하기")
             self.assertTrue(app.text_area(key="caption").disabled)
             self.assertFalse(any("게시하기" in button.label for button in app.button))
@@ -330,7 +350,7 @@ class AppTests(unittest.TestCase):
 
     def test_guided_reel_from_cards_to_caption(self):
         plan = [{"title": f"컷{i}", "seconds": 4, "instruction": "천천히 돌아 주세요", "subtitle": f"자막{i}"} for i in range(5)]
-        app = self.app(demo=True)
+        app = self.app(cloud_name="")
         with patch("ai.plan_cuts", return_value=plan) as planner, \
                 patch("media.assemble_reel", return_value={**VIDEO, "data": clip(3)}) as assemble, \
                 patch("ai.generate", return_value={"caption": "릴스 글", "hashtags": ["#셔츠"]}) as generate:
@@ -353,7 +373,10 @@ class AppTests(unittest.TestCase):
             self.assertEqual([cut[0] for cut in cuts], [f"clip{i}".encode() for i in range(1, 6)])
             self.assertEqual(cuts[2][1:], ("고친 자막", 4))
 
+            self.assertEqual(app.get("download_button")[0].proto.label, "영상 저장하기")
             self.click(app, "자동 생성")
+            # Without hosting keys the video can be saved, but no token is requested.
+            self.assertFalse(any("토큰" in field.label for field in app.text_input))
             self.assertEqual(app.text_area(key="caption").value, "릴스 글")
             self.assertEqual(generate.call_args.args[1]["자랑 한마디"], "안 구겨져요")
             self.assertEqual(assemble.call_count, 1)
@@ -361,11 +384,6 @@ class AppTests(unittest.TestCase):
             # An edited subtitle makes the finished reel stale, so it can no longer be used.
             app.text_input(key="subtitle1-0").set_value("새 자막").run()
             self.assertTrue(next(b for b in app.button if b.label == "다시 생성").disabled)
-
-    def test_demo_generates_but_cannot_publish(self):
-        app = self.app(demo=True, cloud_name="").run()
-        self.assertEqual(len(app.file_uploader), 1)
-        self.assertFalse(any("게시하기" in button.label for button in app.button))
 
 
 if __name__ == "__main__":
