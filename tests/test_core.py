@@ -108,6 +108,32 @@ class MediaTests(unittest.TestCase):
             self.assertTrue(post.call_args.args[0].endswith("/demo/video/destroy"))
 
 
+class ReelTests(unittest.TestCase):
+    def test_five_cuts_become_one_vertical_reel_with_subtitles(self):
+        wide, tall = clip(seconds=6, size="640x360"), clip(seconds=3, size="360x640", audio=False)
+        cuts = [(tall, "첫인상", 3), (wide, "", 4), (tall, "도톰한 원단: 100% '면'", 4), (wide, "주머니", 4), (tall, "마무리", 3)]
+        reel = media.assemble_reel(cuts)
+        info = describe(reel["data"])
+        for expected in ("h264", "yuv420p", "1080x1920", "30 fps", "aac"):
+            self.assertIn(expected, info)
+        # The third cut is only 3 seconds long, so 3+4+3+4+3.
+        self.assertRegex(info, r"Duration: 00:00:1[67]\.")
+        self.assertEqual((reel["kind"], len(reel["frames"])), ("video", 6))
+
+    def test_too_short_or_unreadable_cut_names_the_cut(self):
+        good = clip(seconds=3)
+        for bad, message in ((clip(seconds=1), "2번째 컷.*2초"), (b"not a video", "2번째 컷.*읽을 수 없")):
+            with self.assertRaisesRegex(ValueError, message):
+                media.assemble_reel([(good, "", 3), (bad, "", 3)])
+
+    def test_subtitle_wraps_inside_the_frame_and_drops_unsupported_emoji(self):
+        with Image.open(BytesIO(media.subtitle_image("가" * 30))) as image:
+            left, top, right, bottom = image.getchannel("A").getbbox()
+            self.assertEqual(image.size, (1080, 1920))
+            self.assertTrue(left >= 60 and right <= 1020 and top > 960 and bottom < 1560, (left, top, right, bottom))
+        self.assertEqual(media.subtitle_image("원단 😀✨"), media.subtitle_image("원단"))
+
+
 class CaptionTests(unittest.TestCase):
     def test_limits_and_tags(self):
         ai.validate_caption("가" * 2200)
