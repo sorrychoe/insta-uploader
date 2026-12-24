@@ -9,8 +9,6 @@ import ai
 import instagram
 import media
 
-HOSTING = ("cloud_name", "cloud_api_key", "cloud_api_secret")  # Only publishing needs these.
-
 st.set_page_config(page_title="인스타 업로더", page_icon="assets/icon.ico", layout="wide")
 state = st.session_state
 
@@ -119,7 +117,7 @@ def upload_source(busy):
     files = st.file_uploader("사진·영상 1~10개", type=[*media.IMAGE_TYPES, *media.VIDEO_TYPES],
                              accept_multiple_files=True, max_upload_size=200, disabled=busy,
                              key=f"files{state.get('uploader', 0)}",
-                             help="영상은 3초~3분. 영상 1개는 릴스로, 2개 이상은 넘겨 보는 게시물로 올라갑니다.")
+                             help="영상은 3초~3분. 바로 올리기는 영상만 됩니다. 1개는 릴스로, 2개 이상은 넘겨 보는 게시물로 올라갑니다.")
     if len(files) > 10:
         st.error("한 번에 10개까지 올릴 수 있습니다. 파일을 줄여 주세요.")
         files = []
@@ -246,9 +244,12 @@ def editor(secrets):
             show_result(state.result)
             if state.result["status"] != "실패":
                 return  # Already (or possibly) published: do not offer the same post again.
-        if not ready or not all(secrets.get(key) for key in HOSTING):
+        if not ready:
             return
         st.divider()
+        if any(item["kind"] != "video" for item in items):
+            st.info("사진은 이 화면에서 바로 올릴 수 없습니다. 소개글과 해시태그를 복사해 인스타그램 앱에서 올려 주세요.")
+            return
         if client is None:
             connect_account()
             return
@@ -258,9 +259,8 @@ def editor(secrets):
             state.pop("result", None)
             job = {"progress": "게시 준비 중"}
             state.job = job
-            host = media.Cloudinary(secrets["cloud_name"], secrets["cloud_api_key"], secrets["cloud_api_secret"])
             job["future"] = executor().submit(
-                instagram.upload_post, client, host, items, text, lambda message: job.update(progress=message))
+                instagram.upload_post, client, items, text, lambda message: job.update(progress=message))
             st.rerun()
 
 

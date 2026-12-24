@@ -20,7 +20,6 @@
 |---|---|---|
 | OpenAI | API 키 발급, 결제 등록, **월 사용 한도 설정** | `openai_api_key`, `openai_model` |
 | 접속 코드 | 이용자에게 알려줄 코드를 정함. **인터넷에 공개하면 필수** | `access_code` |
-| Cloudinary (바로 올리기에만 필요) | 가입 후 대시보드에서 확인 | `cloud_name`, `cloud_api_key`, `cloud_api_secret` |
 
 ### 배포 (Streamlit Community Cloud)
 
@@ -35,7 +34,6 @@
 | 증상 | 확인할 것 |
 |---|---|
 | "서비스 준비 중입니다" | `openai_api_key`가 비어 있습니다. |
-| 토큰 입력칸이 보이지 않음 | 올릴 영상이 아직 없거나, Cloudinary 항목이 비어 있습니다. |
+| 토큰 입력칸이 보이지 않음 | 올릴 영상이 아직 없거나, 사진이 섞여 있습니다. 바로 올리기는 영상만 됩니다. |
 | "토큰이 만료되었거나 올바르지 않습니다" | 전체를 복사했는지, Instagram Login용 토큰인지 확인하고 새로 발급합니다. |
 | "토큰에 필요한 권한이 없습니다" | 위 두 권한을 모두 포함해 다시 발급합니다. |
-| 서버 로그에 `Cloudinary cleanup failed` | 적힌 ID의 파일을 Cloudinary Media Library에서 직접 삭제합니다. |

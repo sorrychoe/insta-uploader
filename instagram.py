@@ -1,7 +1,6 @@
 """Instagram account connection and publishing; the publish request is never automatically retried."""
 import re
 import time
-import uuid
 
 import requests
 
@@ -79,38 +78,48 @@ class Instagram:
         except (KeyError, IndexError, TypeError, ValueError):
             raise InstagramError("인스타그램 게시 한도를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.") from None
 
-    def wait_ready(self, container_id, video=False):
-        limit, interval = (300, 5) if video else (60, 2)
-        deadline = time.monotonic() + limit
+    def wait_ready(self, container_id):
+        deadline = time.monotonic() + 300
         while (left := deadline - time.monotonic()) > 0:
             status = self.request("GET", container_id, timeout=min(15, max(0.1, left)), fields="status_code").get("status_code")
             if status == "FINISHED":
                 return
             if status in {"ERROR", "EXPIRED"}:
-                raise InstagramError("인스타그램이 파일을 처리하지 못했습니다. 다른 파일로 다시 시도해 주세요.")
-            time.sleep(min(interval, max(0, deadline - time.monotonic())))
-        raise InstagramError(f"인스타그램 처리 시간이 {limit}초를 초과했습니다. 잠시 후 다시 시도해 주세요.")
+                raise InstagramError("인스타그램이 영상을 처리하지 못했습니다. 다른 영상으로 다시 시도해 주세요.")
+            time.sleep(min(5, max(0, deadline - time.monotonic())))
+        raise InstagramError("인스타그램 처리 시간이 300초를 초과했습니다. 잠시 후 다시 시도해 주세요.")
 
-    def container(self, video, **parameters):
+    def send_video(self, container_id, data):
+        """Send the file itself, so no public hosting is needed. Meta offers this for videos only."""
+        try:
+            response = requests.post(
+                f"https://rupload.facebook.com/ig-api-upload/{VERSION}/{container_id}", data=data, timeout=(10, 300),
+                headers={"Authorization": f"OAuth {self.token}", "offset": "0", "file_size": str(len(data))})
+            sent = response.ok and response.json().get("success") is True
+        except (requests.RequestException, ValueError):
+            sent = False
+        if not sent:
+            raise InstagramError("인스타그램으로 영상을 보내지 못했습니다. 잠시 후 다시 시도하거나, 영상을 저장해 인스타그램 앱에서 올려 주세요.")
+
+    def container(self, data=None, **parameters):
+        if data is not None:
+            parameters["upload_type"] = "resumable"
         container_id = self.require_id(self.request("POST", f"{self.user_id}/media", **parameters))
-        self.wait_ready(container_id, video)
+        if data is not None:
+            self.send_video(container_id, data)
+        self.wait_ready(container_id)
         return container_id
 
-    def create_container(self, media, caption):
-        """media: [(kind, public URL), ...]"""
-        if not 1 <= len(media) <= 10:
-            raise InstagramError("사진·영상을 1~10개 선택해 주세요.")
-        if len(media) == 1:
-            kind, url = media[0]
-            if kind == "video":
-                return self.container(True, media_type="REELS", video_url=url, share_to_feed="true", caption=caption)
-            return self.container(False, image_url=url, caption=caption)
-        children = [
-            self.container(True, media_type="VIDEO", video_url=url, is_carousel_item="true") if kind == "video"
-            else self.container(False, image_url=url, is_carousel_item="true")
-            for kind, url in media]
-        return self.container(any(kind == "video" for kind, _ in media),
-                              media_type="CAROUSEL", children=",".join(children), caption=caption)
+    def create_container(self, items, caption):
+        """items: media.prepare() or media.assemble_reel() results; videos only."""
+        if not 1 <= len(items) <= 10:
+            raise InstagramError("영상을 1~10개 선택해 주세요.")
+        if any(item["kind"] != "video" for item in items):
+            raise InstagramError("사진은 바로 올릴 수 없습니다. 인스타그램 앱에서 올려 주세요.")
+        if len(items) == 1:
+            return self.container(items[0]["data"], media_type="REELS", share_to_feed="true", caption=caption)
+        children = [self.container(item["data"], media_type="VIDEO", is_carousel_item="true") for item in items]
+        return self.container(media_type="CAROUSEL", children=",".join(children), caption=caption)
 
     @staticmethod
     def require_id(payload):
@@ -136,22 +145,15 @@ class Instagram:
         return self.request("GET", f"{self.user_id}/media", fields="caption,permalink,timestamp", limit=10).get("data", [])
 
 
-def upload_post(client, host, items, caption, progress=lambda message: None):
+def upload_post(client, items, caption, progress=lambda message: None):
     """Returns {"status": "성공" | "실패" | "확인 필요", "permalink", "detail"}; never raises."""
-    hosted, notes = [], []
-    status, link, media_id, publishing = "실패", "", "", False
+    status, link, detail, media_id, publishing = "실패", "", "", "", False
     try:
         validate_caption(caption)
         if client.remaining() == 0:
             raise InstagramError("오늘 게시할 수 있는 횟수를 모두 사용했습니다. 내일 다시 시도해 주세요.")
-        media = []
-        for index, item in enumerate(items, 1):
-            progress(f"파일 {index}/{len(items)} 전송 중")
-            public_id = f"insta-uploader/{uuid.uuid4().hex}"
-            hosted.append((item["kind"], public_id))  # Recorded before sending, so a timed-out upload is still cleaned up.
-            media.append((item["kind"], host.upload(item, public_id)))
-        progress("인스타그램에서 처리 중 (영상은 몇 분 걸릴 수 있습니다)")
-        container_id = client.create_container(media, caption)
+        progress("인스타그램으로 영상을 보내는 중 (몇 분 걸릴 수 있습니다)")
+        container_id = client.create_container(items, caption)
         progress("게시하는 중")
         publishing = True
         media_id = client.publish(container_id)
@@ -159,19 +161,12 @@ def upload_post(client, host, items, caption, progress=lambda message: None):
         link = client.permalink(media_id)
     except PublishUncertain:
         status = "확인 필요"
-        notes.append("게시 요청 후 응답이 끊겼습니다. 중복 게시를 막기 위해 인스타그램에서 올라갔는지 먼저 확인해 주세요.")
+        detail = "게시 요청 후 응답이 끊겼습니다. 중복 게시를 막기 위해 인스타그램에서 올라갔는지 먼저 확인해 주세요."
     except ValueError as error:
-        notes.append(str(error))
+        detail = str(error)
     except Exception:
         if not media_id:
             status = "확인 필요" if publishing else "실패"
-        notes.append("작업을 끝내지 못했습니다. 인스타그램에서 게시 여부를 확인해 주세요." if publishing
-                     else "작업을 끝내지 못했습니다. 잠시 후 다시 시도해 주세요.")
-    finally:
-        for kind, public_id in hosted:
-            try:
-                host.delete(kind, public_id)
-            except Exception:
-                # Operator's concern, not the seller's: goes to the server log.
-                print(f"Cloudinary cleanup failed, delete manually: {kind} {public_id}", flush=True)
-    return {"status": status, "permalink": link, "detail": "\n".join(notes)}
+        detail = ("작업을 끝내지 못했습니다. 인스타그램에서 게시 여부를 확인해 주세요." if publishing
+                  else "작업을 끝내지 못했습니다. 잠시 후 다시 시도해 주세요.")
+    return {"status": status, "permalink": link, "detail": detail}

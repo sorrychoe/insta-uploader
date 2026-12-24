@@ -1,21 +1,18 @@
-"""Photo/video preparation, frames for the AI, and temporary Cloudinary hosting."""
-import hashlib
+"""Photo/video preparation, reel assembly, and frames for the AI."""
 import math
 import re
 import subprocess
 import tempfile
-import time
 from io import BytesIO
 from pathlib import Path
 
 import imageio_ffmpeg
-import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
 IMAGE_TYPES = ("jpg", "jpeg", "png")
 VIDEO_TYPES = ("mp4", "mov")
 MIN_SECONDS = 3  # Instagram's minimum
-# ponytail: 3 min at 4 Mbps stays under Cloudinary's 100 MB free limit; Instagram itself allows 15 min.
+# ponytail: files are held in memory, so 3 min at 4 Mbps (~90 MB); Instagram allows 15 min and 300 MB.
 MAX_SECONDS = 180
 MIN_CUT_SECONDS = 2
 REEL_SIZE = (1080, 1920)
@@ -169,33 +166,3 @@ def prepare(name, data, carousel):
         return {"kind": "video", "data": video, "frames": frames}
     jpeg = prepare_image(data, ratio=1 if carousel else None)
     return {"kind": "image", "data": jpeg, "frames": [jpeg]}
-
-
-class Cloudinary:
-    def __init__(self, cloud_name, api_key, api_secret):
-        self.base = f"https://api.cloudinary.com/v1_1/{cloud_name}"
-        self.api_key, self.api_secret = api_key, api_secret
-
-    def request(self, kind, action, parameters, files=None):
-        parameters = {**parameters, "timestamp": str(int(time.time()))}
-        signature = "&".join(f"{key}={parameters[key]}" for key in sorted(parameters))
-        data = {**parameters, "api_key": self.api_key,
-                "signature": hashlib.sha1((signature + self.api_secret).encode()).hexdigest()}
-        try:
-            response = requests.post(f"{self.base}/{kind}/{action}", data=data, files=files, timeout=(10, 300))
-            response.raise_for_status()
-            return response.json()
-        except (requests.RequestException, ValueError):
-            raise ValueError("파일을 임시 저장소에 올리지 못했습니다. 잠시 후 다시 시도해 주세요.") from None
-
-    def upload(self, item, public_id):
-        file = ("media.mp4", item["data"], "video/mp4") if item["kind"] == "video" else ("media.jpg", item["data"], "image/jpeg")
-        url = self.request(item["kind"], "upload", {"public_id": public_id}, {"file": file}).get("secure_url", "")
-        if not url.startswith("https://"):
-            raise ValueError("임시 저장소 주소를 받지 못했습니다. 잠시 후 다시 시도해 주세요.")
-        return url
-
-    def delete(self, kind, public_id):
-        result = self.request(kind, "destroy", {"public_id": public_id, "invalidate": "true"})
-        if result.get("result") not in {"ok", "not found"}:
-            raise ValueError("임시 파일을 삭제하지 못했습니다.")

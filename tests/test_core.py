@@ -94,19 +94,6 @@ class MediaTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "읽을 수 없습니다"):
                     media.prepare_video(playlist.encode())
 
-    def test_host_signature_and_resource_type(self):
-        host = media.Cloudinary("demo", "api-key", "secret")
-        with patch("media.time.time", return_value=123), patch("media.requests.post") as post:
-            post.return_value.json.return_value = {"secure_url": "https://example.com/v.mp4"}
-            host.upload(VIDEO, "insta-uploader/one")
-            self.assertTrue(post.call_args.args[0].endswith("/demo/video/upload"))
-            self.assertEqual(post.call_args.kwargs["data"]["signature"],
-                             media.hashlib.sha1(b"public_id=insta-uploader/one&timestamp=123secret").hexdigest())
-            post.return_value.json.return_value = {"result": "error"}
-            with self.assertRaises(ValueError):
-                host.delete("video", "one")
-            self.assertTrue(post.call_args.args[0].endswith("/demo/video/destroy"))
-
 
 class ReelTests(unittest.TestCase):
     def test_five_cuts_become_one_vertical_reel_with_subtitles(self):
@@ -211,27 +198,43 @@ class InstagramTests(unittest.TestCase):
             with self.assertRaises(instagram.InstagramError):
                 instagram.connect("secret-token")
 
-    def test_container_types(self):
+    def test_videos_are_sent_directly_to_instagram(self):
         client = instagram.Instagram("123", "token")
         def run(items):
             ids = iter(["11", "12", "13"])
-            with patch.object(client, "request", side_effect=lambda *a, **k: {"id": next(ids)}) as request, patch.object(client, "wait_ready"):
+            with patch.object(client, "request", side_effect=lambda *a, **k: {"id": next(ids)}) as request, \
+                    patch.object(client, "wait_ready"), patch("instagram.requests.post") as post:
+                post.return_value.json.return_value = {"success": True}
                 client.create_container(items, "글")
-                return [call.kwargs for call in request.call_args_list]
-        self.assertEqual(run([("image", "u")]), [{"image_url": "u", "caption": "글"}])
-        self.assertEqual(run([("video", "u")]), [{"media_type": "REELS", "video_url": "u", "share_to_feed": "true", "caption": "글"}])
-        self.assertEqual(run([("image", "u"), ("video", "v")]), [
-            {"image_url": "u", "is_carousel_item": "true"},
-            {"media_type": "VIDEO", "video_url": "v", "is_carousel_item": "true"},
+                return [call.kwargs for call in request.call_args_list], post.call_args_list
+        created, sent = run([VIDEO])
+        self.assertEqual(created, [{"upload_type": "resumable", "media_type": "REELS", "share_to_feed": "true", "caption": "글"}])
+        self.assertEqual(sent[0].args[0], "https://rupload.facebook.com/ig-api-upload/v27.0/11")
+        self.assertEqual(sent[0].kwargs["data"], b"mp4")
+        self.assertEqual(sent[0].kwargs["headers"], {"Authorization": "OAuth token", "offset": "0", "file_size": "3"})
+        created, sent = run([VIDEO, VIDEO])
+        self.assertEqual(created, [
+            {"upload_type": "resumable", "media_type": "VIDEO", "is_carousel_item": "true"},
+            {"upload_type": "resumable", "media_type": "VIDEO", "is_carousel_item": "true"},
             {"media_type": "CAROUSEL", "children": "11,12", "caption": "글"}])
+        self.assertEqual(len(sent), 2)
+        with self.assertRaisesRegex(instagram.InstagramError, "사진"):
+            run([VIDEO, PHOTO])
+
+    def test_refused_transfer_stops_without_exposing_token(self):
+        client = instagram.Instagram("123", "secret-token")
+        for behavior in ({"side_effect": requests.Timeout("secret-token")}, {"return_value": Mock(ok=False)},
+                         {"return_value": Mock(ok=True, json=lambda: {"debug_info": {"message": "secret-token"}})}):
+            with patch("instagram.requests.post", **behavior), self.assertRaises(instagram.InstagramError) as caught:
+                client.send_video("11", b"mp4")
+            self.assertNotIn("secret-token", str(caught.exception))
 
     def test_wait_limits_and_errors(self):
         client = instagram.Instagram("123", "token")
         with patch.object(client, "request", return_value={"status_code": "ERROR"}), self.assertRaises(instagram.InstagramError):
             client.wait_ready("1")
-        for video, limit in ((False, 60), (True, 300)):
-            with patch("instagram.time.monotonic", side_effect=[0, limit + 1]), self.assertRaisesRegex(instagram.InstagramError, f"{limit}초"):
-                client.wait_ready("1", video)
+        with patch("instagram.time.monotonic", side_effect=[0, 301]), self.assertRaisesRegex(instagram.InstagramError, "300초"):
+            client.wait_ready("1")
 
     def test_api_errors_do_not_expose_token(self):
         client = instagram.Instagram("123", "secret-token")
@@ -250,27 +253,25 @@ class InstagramTests(unittest.TestCase):
                     client.publish("1")
                 self.assertEqual(request.call_count, 1)
 
-    def test_upload_outcomes_always_clean_up(self):
+    def test_upload_outcomes(self):
         lost, failed = instagram.PublishUncertain("x"), instagram.InstagramError("x")
         for where, error, expected in (
                 (None, None, "성공"), ("permalink", failed, "성공"), ("permalink", RuntimeError(), "성공"),
                 ("publish", lost, "확인 필요"), ("publish", RuntimeError(), "확인 필요"), ("publish", failed, "실패"),
-                ("create_container", failed, "실패"), ("upload", ValueError("x"), "실패"), ("delete", ValueError("x"), "성공")):
-            with self.subTest(where=where, error=error), patch("builtins.print"):
-                client, host = Mock(), Mock()
+                ("create_container", failed, "실패"), ("create_container", RuntimeError(), "실패")):
+            with self.subTest(where=where, error=error):
+                client = Mock()
                 client.permalink.return_value = "https://www.instagram.com/p/a/"
                 if where:
-                    getattr(host if where in {"upload", "delete"} else client, where).side_effect = error
-                self.assertEqual(instagram.upload_post(client, host, [VIDEO], "글")["status"], expected)
-                host.delete.assert_called_once()
-                self.assertEqual(host.delete.call_args.args[0], "video")
+                    getattr(client, where).side_effect = error
+                self.assertEqual(instagram.upload_post(client, [VIDEO], "글")["status"], expected)
+                self.assertEqual(client.publish.call_count, 0 if where == "create_container" else 1)
 
 
 class AppTests(unittest.TestCase):
     def app(self, **secrets):
         app = AppTest.from_file(APP, default_timeout=20)
-        for key in ("openai_api_key", "cloud_name", "cloud_api_key", "cloud_api_secret"):
-            app.secrets[key] = "value"
+        app.secrets["openai_api_key"] = "value"
         for key, value in secrets.items():
             app.secrets[key] = value
         return app
@@ -285,7 +286,7 @@ class AppTests(unittest.TestCase):
     def test_only_the_ai_key_is_required(self):
         app = self.app(openai_api_key="").run()
         self.assertIn("openai_api_key", app.error[0].value)
-        app = self.app(cloud_name="").run()
+        app = self.app().run()
         self.assertFalse(app.exception)
         self.assertEqual(len(app.file_uploader), 1)
 
@@ -304,6 +305,7 @@ class AppTests(unittest.TestCase):
         client = instagram.Instagram("1", "token", "shop")
         with patch("instagram.connect", return_value=client) as connect, \
                 patch("ai.generate", return_value={"caption": "멋진 상품", "hashtags": ["#상품"]}) as generate, \
+                patch("media.prepare", return_value={**VIDEO, "data": clip(3)}), \
                 patch("instagram.upload_post") as upload:
             def slow(*_):
                 time.sleep(1)
@@ -312,7 +314,7 @@ class AppTests(unittest.TestCase):
             app.run()
             self.assertFalse(any("토큰" in field.label for field in app.text_input))
             app.radio(key="mode").set_value("사진·영상 올리기").run()
-            app.file_uploader[0].set_value([("a.png", png(), "image/png"), ("b.png", png(), "image/png")])
+            app.file_uploader[0].set_value([("a.mp4", b"a", "video/mp4"), ("b.mov", b"b", "video/quicktime")])
             app.run()
             self.click(app, "자동 생성")
             self.assertFalse(app.exception)
@@ -344,13 +346,13 @@ class AppTests(unittest.TestCase):
             self.assertIn("게시했습니다", app.success[0].value)
             self.assertFalse(any("게시하기" in button.label for button in app.button))
             self.assertEqual(upload.call_count, 1)
-            self.assertEqual(upload.call_args.args[3], "멋진 상품\n\n#상품")
+            self.assertEqual(upload.call_args.args[2], "멋진 상품\n\n#상품")
             self.click(app, "새 게시물")
             self.assertEqual(app.text_area(key="caption").value, "")
 
     def test_guided_reel_from_cards_to_caption(self):
         plan = [{"title": f"컷{i}", "seconds": 4, "instruction": "천천히 돌아 주세요", "subtitle": f"자막{i}"} for i in range(5)]
-        app = self.app(cloud_name="")
+        app = self.app()
         with patch("ai.plan_cuts", return_value=plan) as planner, \
                 patch("media.assemble_reel", return_value={**VIDEO, "data": clip(3)}) as assemble, \
                 patch("ai.generate", return_value={"caption": "릴스 글", "hashtags": ["#셔츠"]}) as generate:
@@ -375,8 +377,6 @@ class AppTests(unittest.TestCase):
 
             self.assertEqual(app.get("download_button")[0].proto.label, "영상 저장하기")
             self.click(app, "자동 생성")
-            # Without hosting keys the video can be saved, but no token is requested.
-            self.assertFalse(any("토큰" in field.label for field in app.text_input))
             self.assertEqual(app.text_area(key="caption").value, "릴스 글")
             self.assertEqual(generate.call_args.args[1]["자랑 한마디"], "안 구겨져요")
             self.assertEqual(assemble.call_count, 1)
@@ -384,6 +384,15 @@ class AppTests(unittest.TestCase):
             # An edited subtitle makes the finished reel stale, so it can no longer be used.
             app.text_input(key="subtitle1-0").set_value("새 자막").run()
             self.assertTrue(next(b for b in app.button if b.label == "다시 생성").disabled)
+
+    def test_photos_get_a_caption_but_no_token_request(self):
+        app = self.app().run()
+        app.radio(key="mode").set_value("사진·영상 올리기").run()
+        app.file_uploader[0].set_value([("a.png", png(), "image/png")])
+        app.run()
+        self.assertFalse(next(b for b in app.button if "자동 생성" in b.label).disabled)
+        self.assertTrue(any("사진은" in info.value for info in app.info))
+        self.assertFalse(any("토큰" in field.label for field in app.text_input))
 
 
 if __name__ == "__main__":
