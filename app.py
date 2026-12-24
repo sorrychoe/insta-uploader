@@ -1,4 +1,4 @@
-"""Streamlit web app. Service keys live in server secrets; users only log in to Instagram."""
+"""Streamlit web app. Service keys live in server secrets; users only paste their Instagram token."""
 from concurrent.futures import ThreadPoolExecutor
 
 import streamlit as st
@@ -7,7 +7,7 @@ import ai
 import instagram
 import media
 
-REQUIRED = ("openai_api_key", "ig_app_id", "ig_app_secret", "redirect_uri", "cloud_name", "cloud_api_key", "cloud_api_secret")
+REQUIRED = ("openai_api_key", "cloud_name", "cloud_api_key", "cloud_api_secret")
 
 st.set_page_config(page_title="인스타 업로더", page_icon="assets/icon.ico", layout="wide")
 state = st.session_state
@@ -25,37 +25,26 @@ def load_secrets():
         return {}
 
 
-def browser_id():
-    """Streamlit's per-browser cookie "2|mask|masked|time"; the mask changes on each request, so undo it."""
-    try:
-        _, mask, masked, _ = st.context.cookies["_streamlit_xsrf"].strip('"').split("|")
-        mask = bytes.fromhex(mask)
-        return bytes(byte ^ mask[i % 4] for i, byte in enumerate(bytes.fromhex(masked))).hex()
-    except (KeyError, ValueError, IndexError):
-        return ""
-
-
-def login(secrets):
-    params = st.query_params.to_dict()
-    if "code" in params or "error" in params:
-        st.query_params.clear()  # A login code works once; never replay it on refresh.
-        if "error" in params:
-            st.warning("인스타그램 연결이 취소되었습니다. 다시 연결해 주세요.")
-        elif not instagram.valid_state(params.get("state", ""), secrets["ig_app_secret"], browser_id()):
-            st.warning("연결 시간이 지났습니다. 아래 버튼으로 다시 연결해 주세요.")
-        else:
-            try:
-                with st.spinner("인스타그램에 연결하는 중"):
-                    state.client = instagram.connect(
-                        secrets["ig_app_id"], secrets["ig_app_secret"], secrets["redirect_uri"], params["code"])
-                st.rerun()
-            except ValueError as error:
-                st.error(str(error))
-    st.write("사진이나 영상을 올리면 AI가 소개글과 해시태그를 쓰고, 인스타그램에 바로 게시합니다.")
-    st.link_button("인스타그램 연결하기", instagram.authorize_url(
-        secrets["ig_app_id"], secrets["redirect_uri"],
-        instagram.make_state(secrets["ig_app_secret"], browser_id())), type="primary")
-    st.caption("비즈니스 또는 크리에이터 계정이 필요합니다. 비밀번호는 인스타그램에만 입력하며, 이 서비스에 저장되지 않습니다.")
+def login():
+    st.write("찍을 컷을 알려 드리고, 찍은 영상을 릴스로 만들어 소개글·해시태그와 함께 인스타그램에 올립니다.")
+    with st.form("login"):
+        token = st.text_input("인스타그램 액세스 토큰", type="password", autocomplete="off")
+        submitted = st.form_submit_button("연결하기", type="primary")
+    st.caption("토큰은 저장하지 않습니다. 새로고침하거나 창을 닫으면 다시 입력해야 합니다.")
+    with st.expander("토큰은 어디서 받나요?"):
+        st.markdown(
+            "1. 인스타그램 앱에서 **비즈니스** 또는 **크리에이터** 계정으로 전환합니다.\n"
+            "2. [Meta 개발자 콘솔](https://developers.facebook.com/)에서 앱을 만들고 **Instagram** 제품을 추가합니다.\n"
+            "3. **API setup with Instagram login**에서 내 인스타그램 계정을 추가합니다.\n"
+            "4. `instagram_business_basic`, `instagram_business_content_publish` 권한으로 토큰을 생성해 복사합니다.\n\n"
+            "토큰은 비밀번호와 같습니다. 다른 사람에게 보내지 마세요.")
+    if submitted:
+        try:
+            with st.spinner("계정을 확인하는 중"):
+                state.client = instagram.connect(token)
+            st.rerun()
+        except ValueError as error:
+            st.error(str(error))
 
 
 def prepare_files(files):
@@ -260,7 +249,7 @@ def main():
         return
     client = state.get("client")
     if client is None and not demo:
-        login(secrets)
+        login()
         return
     if client:
         with st.sidebar:

@@ -189,25 +189,27 @@ class CaptionTests(unittest.TestCase):
 
 
 class InstagramTests(unittest.TestCase):
-    def test_login_state_is_signed_expiring_and_browser_bound(self):
-        state = instagram.make_state("secret", "browser")
-        self.assertTrue(instagram.valid_state(state, "secret", "browser"))
-        old = instagram.make_state("secret", "browser", time.time() - 3700)
-        for bad, browser in ((state, "other"), (old, "browser"), ("", "browser"), ("²." + "0" * 64, "browser"), (state[:-1] + "한", "browser")):
-            self.assertFalse(instagram.valid_state(bad, "secret", browser))
+    def test_token_alone_identifies_the_account(self):
+        for payload in ({"user_id": "123", "username": "shop"}, {"data": [{"user_id": 123, "username": "shop"}]}):
+            with patch("instagram.requests.request") as request:
+                request.return_value.json.return_value = payload
+                client = instagram.connect("  my-token\n")
+                self.assertEqual((client.user_id, client.token, client.username), ("123", "my-token", "shop"))
+                self.assertNotIn("my-token", request.call_args.args[1] + str(request.call_args.kwargs["params"]))
 
-    def test_connect_accepts_wrapped_and_flat_responses_and_hides_secrets(self):
-        for wrap in (lambda value: value, lambda value: {"data": [value]}):
-            with patch("instagram.requests.post") as post, patch("instagram.requests.get") as get:
-                post.return_value.json.return_value = wrap({"access_token": "short", "user_id": 1})
-                get.return_value.json.side_effect = [{"access_token": "long"}, wrap({"user_id": "123", "username": "shop"})]
-                client = instagram.connect("app", "secret", "https://a/", "code#_")
-                self.assertEqual((client.user_id, client.token, client.username), ("123", "long", "shop"))
-                self.assertEqual(post.call_args.kwargs["data"]["code"], "code")
-        with patch("instagram.requests.post", side_effect=requests.ConnectionError("secret")):
-            with self.assertRaises(instagram.InstagramError) as caught:
-                instagram.connect("app", "secret", "https://a/", "code")
-            self.assertNotIn("secret", str(caught.exception))
+    def test_bad_tokens_are_explained_without_exposing_them(self):
+        with patch("instagram.requests.request") as request:
+            for token in ("", "   ", "토큰", "two words"):
+                with self.assertRaisesRegex(instagram.InstagramError, "토큰"):
+                    instagram.connect(token)
+            request.assert_not_called()
+            request.return_value.json.return_value = {"error": {"code": 190, "message": "bad secret-token"}}
+            with self.assertRaisesRegex(instagram.InstagramError, "토큰이 만료") as caught:
+                instagram.connect("secret-token")
+            self.assertNotIn("secret-token", str(caught.exception))
+            request.return_value.json.return_value = {"username": "shop"}
+            with self.assertRaises(instagram.InstagramError):
+                instagram.connect("secret-token")
 
     def test_container_types(self):
         client = instagram.Instagram("123", "token")
@@ -267,7 +269,7 @@ class InstagramTests(unittest.TestCase):
 class AppTests(unittest.TestCase):
     def app(self, **secrets):
         app = AppTest.from_file(APP, default_timeout=20)
-        for key in ("openai_api_key", "ig_app_id", "ig_app_secret", "redirect_uri", "cloud_name", "cloud_api_key", "cloud_api_secret"):
+        for key in ("openai_api_key", "cloud_name", "cloud_api_key", "cloud_api_secret"):
             app.secrets[key] = "value"
         for key, value in secrets.items():
             app.secrets[key] = value
@@ -284,19 +286,18 @@ class AppTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertEqual(len(app.file_uploader), 0)
 
-    def test_forged_login_is_refused(self):
-        app = self.app()
-        app.query_params["code"], app.query_params["state"] = "stolen", "1.bad"
-        with patch("instagram.connect") as connect:
-            app.run()
-            connect.assert_not_called()
-        self.assertEqual(len(app.warning), 1)
+    def test_rejected_token_stays_on_the_login_screen(self):
+        app = self.app().run()
+        with patch("instagram.connect", side_effect=instagram.InstagramError("토큰이 만료되었습니다.")):
+            app.text_input[0].set_value("bad")
+            self.click(app, "연결하기")
+        self.assertIn("토큰", app.error[0].value)
+        self.assertEqual(len(app.file_uploader), 0)
 
     def test_login_generate_and_publish_once(self):
         app = self.app()
-        app.query_params["code"], app.query_params["state"] = "code", instagram.make_state("value", "")
         client = instagram.Instagram("1", "token", "shop")
-        with patch("instagram.connect", return_value=client), \
+        with patch("instagram.connect", return_value=client) as connect, \
                 patch("ai.generate", return_value={"caption": "멋진 상품", "hashtags": ["#상품"]}) as generate, \
                 patch("instagram.upload_post") as upload:
             def slow(*_):
@@ -304,6 +305,9 @@ class AppTests(unittest.TestCase):
                 return {"status": "성공", "permalink": "https://www.instagram.com/p/a/", "detail": ""}
             upload.side_effect = slow
             app.run()
+            app.text_input[0].set_value("my-token")
+            self.click(app, "연결하기")
+            connect.assert_called_once_with("my-token")
             app.radio(key="mode").set_value("사진·영상 올리기").run()
             app.file_uploader[0].set_value([("a.png", png(), "image/png"), ("b.png", png(), "image/png")])
             app.run()
@@ -359,7 +363,7 @@ class AppTests(unittest.TestCase):
             self.assertTrue(next(b for b in app.button if b.label == "다시 생성").disabled)
 
     def test_demo_generates_but_cannot_publish(self):
-        app = self.app(demo=True, ig_app_id="").run()
+        app = self.app(demo=True, cloud_name="").run()
         self.assertEqual(len(app.file_uploader), 1)
         self.assertFalse(any("게시하기" in button.label for button in app.button))
 

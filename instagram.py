@@ -1,10 +1,7 @@
-"""Instagram Login (OAuth) and publishing; the publish request is never automatically retried."""
-import hashlib
-import hmac
+"""Instagram account connection and publishing; the publish request is never automatically retried."""
 import re
 import time
 import uuid
-from urllib.parse import urlencode
 
 import requests
 
@@ -12,8 +9,6 @@ from ai import validate_caption
 
 GRAPH = "https://graph.instagram.com"
 VERSION = "v27.0"
-SCOPES = "instagram_business_basic,instagram_business_content_publish"
-STATE_SECONDS = 3600
 
 
 class InstagramError(ValueError):
@@ -24,50 +19,19 @@ class PublishUncertain(InstagramError):
     pass
 
 
-def make_state(secret, browser, now=None):
-    """Signed, expiring and tied to one browser, so nobody can log a user into someone else's account."""
-    issued = str(int(now or time.time()))
-    return f"{issued}.{hmac.new(secret.encode(), f'{issued}.{browser}'.encode(), hashlib.sha256).hexdigest()}"
-
-
-def valid_state(state, secret, browser):
-    issued = state.partition(".")[0]
-    return (issued.isdecimal() and issued.isascii() and 0 <= time.time() - int(issued) <= STATE_SECONDS
-            and hmac.compare_digest(state.encode(), make_state(secret, browser, int(issued)).encode()))
-
-
-def authorize_url(app_id, redirect_uri, state):
-    return "https://www.instagram.com/oauth/authorize?" + urlencode({
-        "client_id": app_id, "redirect_uri": redirect_uri, "response_type": "code",
-        "scope": SCOPES, "state": state})
-
-
-def unwrap(payload):
-    """Meta documents some responses as {"data": [{...}]} and returns others flat."""
-    data = payload.get("data", payload)
-    return data[0] if isinstance(data, list) else data
-
-
-def connect(app_id, app_secret, redirect_uri, code):
-    """Exchange a login code for a ready client. Tokens never leave server memory."""
+def connect(token):
+    """Check a token the user pasted and return a ready client. The token is never written to disk."""
+    token = token.strip()
+    if not token or not token.isascii() or len(token.split()) != 1:
+        raise InstagramError("인스타그램 액세스 토큰을 빈칸 없이 그대로 붙여 넣어 주세요.")
+    account = Instagram("", token).request("GET", "me", fields="user_id,username")
+    # Meta documents this response as {"data": [{...}]} but also returns it flat.
+    account = account.get("data", account)
+    account = account[0] if isinstance(account, list) and account else account
     try:
-        response = requests.post("https://api.instagram.com/oauth/access_token", timeout=30, data={
-            "client_id": app_id, "client_secret": app_secret, "grant_type": "authorization_code",
-            "redirect_uri": redirect_uri, "code": code.removesuffix("#_")})
-        response.raise_for_status()
-        short = unwrap(response.json())["access_token"]
-        # The short token lasts one hour; the exchanged one outlives any browser session.
-        response = requests.get(f"{GRAPH}/access_token", timeout=30, params={
-            "grant_type": "ig_exchange_token", "client_secret": app_secret, "access_token": short})
-        response.raise_for_status()
-        token = response.json()["access_token"]
-        response = requests.get(f"{GRAPH}/{VERSION}/me", timeout=30, params={"fields": "user_id,username"},
-                                headers={"Authorization": f"Bearer {token}"})
-        response.raise_for_status()
-        account = unwrap(response.json())
         return Instagram(str(account["user_id"]), token, account["username"])
-    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, AttributeError):
-        raise InstagramError("인스타그램 연결을 완료하지 못했습니다. 비즈니스 또는 크리에이터 계정인지 확인한 뒤 다시 연결해 주세요.") from None
+    except (KeyError, TypeError):
+        raise InstagramError("계정 정보를 읽지 못했습니다. 비즈니스 또는 크리에이터 계정의 토큰인지 확인해 주세요.") from None
 
 
 class Instagram:
@@ -97,9 +61,9 @@ class Instagram:
                 error = {}
             code = error.get("code")
             if code == 190:
-                raise InstagramError("인스타그램 연결이 만료되었습니다. 연결을 해제한 뒤 다시 연결해 주세요.")
+                raise InstagramError("토큰이 만료되었거나 올바르지 않습니다. 새 토큰을 발급해 다시 연결해 주세요.")
             if code in (10, 200):
-                raise InstagramError("게시 권한이 없습니다. 다시 연결하면서 모든 권한을 허용해 주세요.")
+                raise InstagramError("토큰에 필요한 권한이 없습니다. instagram_business_basic, instagram_business_content_publish 권한으로 다시 발급해 주세요.")
             if code in (4, 9, 17, 32, 613):
                 raise InstagramError("인스타그램 게시 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
             # Meta's error message can echo request data; expose only safe error identifiers.
