@@ -161,6 +161,22 @@ class CaptionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ai.generate([], {}, "key", "model")
 
+    def test_cut_plan_has_five_cards_with_fixed_roles_and_short_subtitles(self):
+        answer = {f"cut{i}": {"instruction": f" 지시 {i} ", "subtitle": "자" * 40} for i in range(1, 6)}
+        message = SimpleNamespace(refusal=None, content=json.dumps(answer))
+        with patch("ai.OpenAI") as factory:
+            create = factory.return_value.__enter__.return_value.chat.completions.create
+            create.return_value = SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")])
+            cuts = ai.plan_cuts(PHOTO, {"자랑 한마디": "안 구겨져요", "가격": ""}, False, "key", "model")
+            system, user = create.call_args.kwargs["messages"]
+        self.assertEqual([cut["title"] for cut in cuts], ["첫인상", "전체 모습", "원단", "자랑할 곳", "마무리"])
+        self.assertEqual(sum(cut["seconds"] for cut in cuts), 18)
+        self.assertEqual(cuts[0]["instruction"], "지시 1")
+        self.assertTrue(all(len(cut["subtitle"]) == 30 for cut in cuts))
+        self.assertIn("안 구겨져요", user["content"][0]["text"])
+        self.assertIn("옷걸이", user["content"][0]["text"])
+        self.assertEqual(user["content"][-1]["type"], "image_url")
+
     def test_timeout_retries_three_times(self):
         error = ai.APITimeoutError(request=httpx.Request("POST", "https://example.com"))
         with patch("ai.OpenAI") as factory, patch("ai.time.sleep") as sleep:
